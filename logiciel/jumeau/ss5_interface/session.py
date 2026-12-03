@@ -6,9 +6,12 @@ garde ses sorties cycle par cycle, sans rien changer à ce qu'il reçoit ni à
 ce qu'il renvoie. L'interface lit ces enregistrements.
 
 La seule action de l'interface sur le jumeau est la réponse de l'opérateur à
-une demande de confirmation. Elle passe par PresentationEtat.repondre(),
-exactement comme dans la version texte, et elle est journalisée par SS-6.
-Aucune commande n'est émise vers l'installation (EX-F-08).
+une demande de confirmation. L'interface ne touche jamais SS-5 : elle dépose
+la réponse dans la file des confirmations de l'orchestrateur, qui la prend au
+début du cycle suivant, journalise sa réception (confirmation_operateur) puis
+la transmet à SS-5, qui journalise la réponse avec l'instantané de l'écran
+(décision d'architecture du 19 novembre, point 4 ; EX-F-09). Aucune commande
+n'est émise vers l'installation (EX-F-08).
 
 La cadence (×1, ×10, ×60 ou au plus vite), la pause et l'arrêt sont appliqués
 après l'écriture au journal de chaque cycle : un cycle commencé est toujours
@@ -25,13 +28,17 @@ from jumeau.contrat import Variable
 from jumeau.interface import SousSysteme
 from jumeau.orchestrateur import Orchestrateur, modules_par_defaut
 from jumeau.scenario import charger
-from jumeau.ss5_interface import libelle_variable
+from jumeau.ss5_interface import REPONSES, libelle_variable
 from jumeau.ss6_journal import verifier, verifier_journal
 
 DOSSIER_SCENARIOS = Path(__file__).resolve().parents[2] / "scenarios"
 
 # Cadences proposées, en cycles par seconde réelle. None : au plus vite.
 VITESSES = {"1": 1.0, "10": 10.0, "60": 60.0, "max": None}
+
+# Mode « developpement » : tout est montré, grandeurs vraies de SS-1 comprises (banc d'essai).
+# Mode « operateur » : seulement ce qu'un opérateur réel verrait (essai EX-Q-03, correctif G2).
+MODES = ("developpement", "operateur")
 
 ORDRE_MODULES = ("ss1", "ss2", "ss3", "ss4", "ss5", "ss6")
 
@@ -80,11 +87,22 @@ class _Enveloppe(SousSysteme):
     def arreter(self) -> None:
         self.module.arreter()
 
+    def __getattr__(self, nom):
+        # Tout ce que l'enveloppe ne définit pas vient du module enveloppé : l'orchestrateur
+        # lit ainsi la vraie demande de SS-5 (« demande ») et lui transmet la réponse
+        # (« repondre ») prise dans la file des confirmations.
+        if nom == "module":  # pas encore défini : évite une récursion sans fin
+            raise AttributeError(nom)
+        return getattr(self.module, nom)
+
 
 class Session:
     """Un essai à la fois, piloté depuis l'interface."""
 
-    def __init__(self, dossier_sorties: str | Path = "sorties"):
+    def __init__(self, dossier_sorties: str | Path = "sorties", mode: str = "developpement"):
+        if mode not in MODES:
+            raise ValueError(f"Mode inconnu : {mode!r}. Modes possibles : {', '.join(MODES)}.")
+        self.mode = mode
         self.dossier_sorties = Path(dossier_sorties)
         self._verrou = threading.Lock()
         self._fil: threading.Thread | None = None
@@ -110,6 +128,7 @@ class Session:
         self.debut_reel: float | None = None
         self.fin_reelle: float | None = None
         self._ss5 = None
+        self._orch: Orchestrateur | None = None
         self._brouillon: dict = {}
         self.cycles_prevus = scenario["cycles"] if scenario else 0
         # Une liste par grandeur, un élément par cycle journalisé.
@@ -143,7 +162,10 @@ class Session:
         b = self._brouillon
         if cle == "ss1":
             b.clear()
-            b["vraies"] = {v.value: x for v, x in sortie.get("grandeurs_vraies", {}).items()}
+            # En mode opérateur, les grandeurs vraies ne sont jamais copiées : rien ne peut
+            # fuiter vers l'écran, même par erreur. Elles restent dans verite.csv (banc d'essai).
+            if self.mode != "operateur":
+                b["vraies"] = {v.value: x for v, x in sortie.get("grandeurs_vraies", {}).items()}
         elif cle == "ss3":
             b["attendus"] = {v.value: x for v, x in sortie.get("attendus", {}).items()}
             b["pret"] = sortie.get("pret", False)
@@ -264,6 +286,7 @@ class Session:
             self.debut_reel = time.time()
         orch = Orchestrateur(scenario, sortie, modules=enveloppes, silencieux=silencieux,
                              tolerant=tolerant, temps_reel=False)
+        self._orch = orch  # sa file des confirmations reçoit les réponses de l'opérateur
         self._fil = threading.Thread(target=self._executer, args=(orch, cycles), daemon=True,
                                      name="jumeau")
         self._fil.start()
@@ -306,15 +329,21 @@ class Session:
         self._ref = None
 
     def repondre(self, reponse: str) -> str:
-        """Transmet la réponse de l'opérateur à SS-5. Renvoie un message d'état."""
-        if self._ss5 is None or not self.actif:
+        """Dépose la réponse de l'opérateur dans la file des confirmations.
+
+        L'orchestrateur la prend au début du cycle suivant : il journalise sa réception,
+        vérifie qu'elle répond à la demande encore en cours, puis la transmet à SS-5.
+        Renvoie le message à afficher à l'opérateur.
+        """
+        if reponse not in REPONSES:
+            return f"Réponse invalide : {reponse!r}."
+        if self._orch is None or self._ss5 is None or not self.actif:
             return "Aucun essai en cours."
-        try:
-            self._ss5.repondre(reponse)
-        except ValueError as erreur:
-            return str(erreur)
-        verbe = "confirmé" if reponse == "confirme" else "refusé"
-        return f"Passage en fonctionnement dégradé {verbe}. Réponse journalisée au cycle suivant."
+        demande = getattr(self._ss5, "demande", None)  # lecture seule
+        if demande is None:
+            return "Aucune demande de confirmation en cours."
+        self._orch.confirmations.deposer({"k_demande": demande["k"], "decision": reponse})
+        return "Réponse transmise ; elle sera journalisée au cycle suivant."
 
     def rapport_journal(self):
         """Rapport complet du vérificateur de SS-6, ou None s'il n'y a pas encore de journal."""

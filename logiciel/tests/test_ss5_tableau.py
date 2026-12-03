@@ -127,3 +127,194 @@ def test_l_axe_du_temps_couvre_tout_le_scenario(tmp_path):
     inst = session.instantane(complet=True)
     for figure in (tableau.figure_grandeurs, tableau.figure_residus, tableau.figure_sommes):
         assert list(figure(inst).layout.xaxis.range) == [0, 300]
+
+
+# ----- Correctif G1 : la réponse de l'opérateur passe par la file des confirmations -----
+# Décision d'architecture du 19 novembre, point 4 ; EX-F-09.
+
+def _attendre_demande(session, delai=60):
+    """Attend que SS-5 ouvre une demande de confirmation (cycle 1 270 sur derive_lente)."""
+    limite = time.monotonic() + delai
+    while getattr(session._ss5, "demande", None) is None:
+        assert session.actif and time.monotonic() < limite, "aucune demande de confirmation"
+        time.sleep(0.002)
+
+
+def _evenements_par_entree(dossier):
+    import json
+    import sqlite3
+    cx = sqlite3.connect(Path(dossier) / "journal.sqlite")
+    try:
+        lignes = cx.execute("SELECT k, contenu FROM journal ORDER BY sequence").fetchall()
+    finally:
+        cx.close()
+    return [(k, json.loads(contenu)["evenements"]) for k, contenu in lignes]
+
+
+def test_la_reponse_de_l_operateur_passe_par_la_file_et_sa_reception_est_journalisee(tmp_path):
+    from jumeau.ss6_journal import verifier
+    session = Session(tmp_path)
+    session.lancer(SCENARIOS / "derive_lente.json", vitesse=None)
+    _attendre_demande(session)
+    session.mettre_en_pause()
+    k_demande = session._ss5.demande["k"]
+    assert "invalide" in session.repondre("oui").lower()
+    message = session.repondre("confirme")
+    session.reprendre()
+    session._fil.join(timeout=60)
+    assert message == "Réponse transmise ; elle sera journalisée au cycle suivant."
+
+    entrees = [(k, [e["type"] for e in evs]) for k, evs in _evenements_par_entree(session.sortie)
+               if any(e["type"] == "confirmation_operateur" for e in evs)]
+    assert len(entrees) == 1, entrees
+    k, types = entrees[0]
+    assert k > k_demande
+    assert types.index("confirmation_operateur") < types.index("reponse_operateur")
+    assert "confirmation_sans_effet" not in types
+    rapport = verifier(session.sortie)
+    assert rapport.confirmations == 1 and rapport.reponses == 1
+    assert rapport.integre
+
+
+def test_une_reponse_a_une_demande_perimee_est_journalisee_sans_effet(tmp_path):
+    session = Session(tmp_path)
+    session.lancer(SCENARIOS / "derive_lente.json", vitesse=None)
+    _attendre_demande(session)
+    session.mettre_en_pause()
+    k_demande = session._ss5.demande["k"]
+    session._orch.confirmations.deposer({"k_demande": k_demande - 1, "decision": "confirme"})
+    session.reprendre()
+    session._fil.join(timeout=60)
+
+    sans_effet = [e for _, evs in _evenements_par_entree(session.sortie) for e in evs
+                  if e["type"] == "confirmation_sans_effet"]
+    assert [e["motif"] for e in sans_effet] == ["demande_perimee"]
+    reponses = [e for _, evs in _evenements_par_entree(session.sortie) for e in evs
+                if e["type"] == "reponse_operateur"]
+    assert reponses == []
+
+
+def test_l_orchestrateur_voit_la_demande_de_ss5_a_travers_l_enveloppe(tmp_path):
+    session = Session(tmp_path)
+    session.lancer(SCENARIOS / "derive_lente.json", vitesse=None)
+    _attendre_demande(session)
+    session.mettre_en_pause()
+    try:
+        assert session._orch.modules["ss5"].demande == session._ss5.demande
+    finally:
+        session.arreter(attendre=True)
+
+
+def test_sans_demande_en_cours_la_reponse_est_refusee(tmp_path):
+    session = Session(tmp_path)
+    session.lancer(SCENARIOS / "nominal.json", vitesse=200.0)
+    time.sleep(0.2)
+    try:
+        assert session.repondre("confirme") == "Aucune demande de confirmation en cours."
+    finally:
+        session.arreter(attendre=True)
+
+
+def test_l_interface_n_appelle_jamais_ss5_directement():
+    dossier = Path(__file__).resolve().parent.parent / "jumeau" / "ss5_interface"
+    for nom in ("session.py", "tableau.py"):
+        assert "_ss5.repondre(" not in (dossier / nom).read_text(encoding="utf-8"), nom
+
+
+# ----- Correctif G2 : mode opérateur sans grandeurs vraies (essai EX-Q-03) -----
+
+def _page_en_json(app):
+    """La page entière, composants imbriqués compris, comme Dash l'envoie au navigateur."""
+    import json
+    from plotly.utils import PlotlyJSONEncoder
+    disposition = app.layout() if callable(app.layout) else app.layout
+    return json.loads(json.dumps(disposition, cls=PlotlyJSONEncoder))
+
+
+def _texte_de_la_page(app) -> str:
+    import json
+    return json.dumps(_page_en_json(app), ensure_ascii=False)
+
+
+def _identifiants_de_la_page(app) -> set:
+    ids = set()
+
+    def parcourir(noeud):
+        if isinstance(noeud, dict):
+            if "id" in noeud.get("props", {}):
+                ids.add(noeud["props"]["id"])
+            for v in noeud.values():
+                parcourir(v)
+        elif isinstance(noeud, list):
+            for v in noeud:
+                parcourir(v)
+    parcourir(_page_en_json(app))
+    return ids
+
+
+def test_en_mode_operateur_aucune_grandeur_vraie_n_est_enregistree(tmp_path):
+    session = Session(tmp_path, mode="operateur")
+    session.lancer(SCENARIOS / "derive_lente.json", vitesse=None, cycles=700)
+    session._fil.join(timeout=60)
+    inst = session.instantane(complet=True)
+    assert inst["n"] == 700
+    assert all(x is None for serie in inst["vraie"].values() for x in serie)
+
+
+def test_en_mode_developpement_les_grandeurs_vraies_restent_enregistrees(tmp_path):
+    inst = executer(tmp_path, "derive_lente.json", cycles=50).instantane(complet=True)
+    assert all(x is not None for serie in inst["vraie"].values() for x in serie)
+
+
+def test_la_page_operateur_ne_montre_que_la_conduite(tmp_path):
+    session = Session(tmp_path, mode="operateur")
+    app = tableau.creer_application(session, scenario_initial=str(SCENARIOS / "derive_lente.json"),
+                                    mode="operateur")
+    texte = _texte_de_la_page(app)
+    for interdit in ("vraie", "Analyse", "choix-scenario", "description-scenario", "derive_lente",
+                     "Dérive lente", "Chaîne de traitement"):
+        assert interdit not in texte, interdit
+    for attendu in ("vue-permanente", "bouton-lancer", "bouton-pause", "bouton-arreter", "bouton-confirmer"):
+        assert attendu in texte, attendu
+
+
+def test_la_page_de_developpement_garde_l_analyse(tmp_path):
+    texte = _texte_de_la_page(tableau.creer_application(Session(tmp_path)))
+    assert "Analyse" in texte and "choix-scenario" in texte
+
+
+@pytest.mark.parametrize("mode", ["developpement", "operateur"])
+def test_chaque_rappel_vise_des_elements_presents_dans_la_page(tmp_path, mode):
+    session = Session(tmp_path, mode=mode)
+    app = tableau.creer_application(session, scenario_initial=str(SCENARIOS / "derive_lente.json"), mode=mode)
+    ids = _identifiants_de_la_page(app)
+    for cle, rappel in app.callback_map.items():
+        sorties = [s.split(".")[0] for s in cle.strip(".").split("...")]
+        entrees = [e["id"] for e in rappel["inputs"] + rappel.get("state", [])]
+        manquants = [i for i in sorties + entrees if i not in ids]
+        assert not manquants, (cle, manquants)
+
+
+def test_l_en_tete_operateur_ne_nomme_pas_le_scenario(tmp_path):
+    session = Session(tmp_path, mode="operateur")
+    app = tableau.creer_application(session, scenario_initial=str(SCENARIOS / "derive_lente.json"),
+                                    mode="operateur")
+    session.lancer(SCENARIOS / "derive_lente.json", vitesse=None, cycles=100)
+    session._fil.join(timeout=60)
+    cle = next(c for c in app.callback_map if "entete-essai.children" in c)
+    sorties = [{"id": s.split(".")[0], "property": s.split(".")[1]} for s in cle.strip(".").split("...")]
+    import json
+    reponse = json.dumps(json.loads(app.callback_map[cle]["callback"](1, outputs_list=sorties)),
+                         ensure_ascii=False)
+    assert "Dérive lente" not in reponse and "Graine" not in reponse
+    assert "TERMINÉ" in reponse
+
+
+def test_lancer_propose_l_option_mode():
+    import os
+    import subprocess
+    import sys
+    env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+    p = subprocess.run([sys.executable, "lancer.py", "--help"], cwd=Path(__file__).resolve().parent.parent,
+                       capture_output=True, text=True, encoding="utf-8", env=env)
+    assert "--mode" in p.stdout and "operateur" in p.stdout

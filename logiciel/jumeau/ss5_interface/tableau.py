@@ -11,7 +11,8 @@ Trois pages :
   Journal    intégrité de la chaîne SHA-256 (SS-6) et événements de l'essai.
 
 L'interface lit les enregistrements de la session. Elle ne renvoie au jumeau
-que la réponse de l'opérateur, par PresentationEtat.repondre().
+que la réponse de l'opérateur, déposée dans la file des confirmations de
+l'orchestrateur, qui la journalise et la transmet à SS-5 au cycle suivant.
 
 Exécution, depuis le dossier logiciel :
     python lancer.py --interface
@@ -479,6 +480,29 @@ def _page_journal() -> html.Div:
     ], id="page-journal", className="page cachee")
 
 
+def _champ_cadence(vitesse_initiale: str) -> html.Div:
+    return html.Div([html.Label("Cadence"),
+                     dcc.RadioItems(id="choix-vitesse", value=vitesse_initiale, inline=True,
+                                    className="segments", inputClassName="segment-entree",
+                                    labelClassName="segment",
+                                    options=[{"label": "Temps réel", "value": "1"}, {"label": "× 10", "value": "10"},
+                                             {"label": "× 60", "value": "60"}, {"label": "Max", "value": "max"}])],
+                    className="champ")
+
+
+def _commandes_essai() -> html.Div:
+    return html.Div([html.Button("Lancer l'essai", id="bouton-lancer", className="bouton bouton-principal",
+                                 n_clicks=0),
+                     html.Button("Pause", id="bouton-pause", className="bouton", n_clicks=0, disabled=True),
+                     html.Button("Arrêter", id="bouton-arreter", className="bouton", n_clicks=0, disabled=True)],
+                    className="commandes")
+
+
+def _barre_operateur(vitesse_initiale: str) -> html.Div:
+    """Mode opérateur : ni liste ni description des scénarios ; le scénario vient de la ligne de commande."""
+    return html.Div([_champ_cadence(vitesse_initiale), _commandes_essai()], className="barre-essai")
+
+
 def _barre_essai(scenarios: list[dict], scenario_initial: str | None, vitesse_initiale: str) -> html.Div:
     options = [{"label": f"{s['nom']}  ({s['fichier']}, {_entier(s['cycles'])} cycles)", "value": s["chemin"]}
                for s in scenarios]
@@ -487,26 +511,20 @@ def _barre_essai(scenarios: list[dict], scenario_initial: str | None, vitesse_in
         html.Div([html.Label("Scénario", htmlFor="choix-scenario"),
                   dcc.Dropdown(id="choix-scenario", options=options, value=valeur, clearable=False,
                                searchable=False, className="choix-scenario")], className="champ champ-large"),
-        html.Div([html.Label("Cadence"),
-                  dcc.RadioItems(id="choix-vitesse", value=vitesse_initiale, inline=True,
-                                 className="segments", inputClassName="segment-entree",
-                                 labelClassName="segment",
-                                 options=[{"label": "Temps réel", "value": "1"}, {"label": "× 10", "value": "10"},
-                                          {"label": "× 60", "value": "60"}, {"label": "Max", "value": "max"}])],
-                 className="champ"),
+        _champ_cadence(vitesse_initiale),
         html.Div([html.Label("Mode"),
                   dcc.Checklist(id="choix-tolerant", options=[{"label": "Tolérant aux pannes", "value": "oui"}],
                                 value=[], className="case", inputClassName="case-entree")], className="champ"),
-        html.Div([html.Button("Lancer l'essai", id="bouton-lancer", className="bouton bouton-principal", n_clicks=0),
-                  html.Button("Pause", id="bouton-pause", className="bouton", n_clicks=0, disabled=True),
-                  html.Button("Arrêter", id="bouton-arreter", className="bouton", n_clicks=0, disabled=True)],
-                 className="commandes"),
+        _commandes_essai(),
         html.Div(id="description-scenario", className="description-scenario"),
     ], className="barre-essai")
 
 
 def creer_application(session: Session, *, scenario_initial: str | None = None,
-                      vitesse_initiale: str = "1") -> Dash:
+                      vitesse_initiale: str = "1", mode: str = "developpement") -> Dash:
+    """Application Dash. En mode « operateur » (correctif G2, essai EX-Q-03), la page ne montre que
+    la conduite : ni grandeurs vraies, ni chaîne de traitement, ni analyse, ni journal, ni nom
+    de scénario."""
     app = Dash(__name__, title="Surveillance de la boucle, jumeau numérique", update_title=None,
                assets_folder=str(DOSSIER / "assets"))
     scenarios = scenarios_disponibles()
@@ -516,6 +534,32 @@ def creer_application(session: Session, *, scenario_initial: str | None = None,
         if scenario_initial not in descriptions:
             scenarios.append({"chemin": scenario_initial, "fichier": Path(scenario_initial).name,
                               "nom": Path(scenario_initial).stem, "description": "", "cycles": 0})
+
+    if mode == "operateur":
+        def disposition_operateur():
+            return html.Div([
+                dcc.Interval(id="horloge", interval=1000),
+                dcc.Store(id="version-conduite"),
+                # Un seul onglet, la conduite : ce champ caché tient lieu de sélecteur d'onglets.
+                dcc.Input(id="onglets", type="hidden", value="conduite"),
+                html.Header([
+                    html.Div([html.Div("Boucle thermohydraulique", className="site"),
+                              html.H1("Surveillance par jumeau numérique")], className="titre"),
+                    html.Div(id="entete-essai", className="entete-essai"),
+                    html.Div([html.Div(id="entete-temps", className="entete-temps"),
+                              html.Button("Noir et blanc", id="bouton-nb", className="bouton bouton-discret",
+                                          n_clicks=0)], className="entete-droite"),
+                ], className="entete"),
+                _barre_operateur(vitesse_initiale),
+                html.Div(id="message-essai", className="message-essai"),
+                html.Main([_page_conduite()]),
+                html.Footer("SS-5, présentation par état. Affichage seul, aucune commande vers l'installation "
+                            "(EX-F-08).", className="pied"),
+            ], id="racine", className="hmi")
+
+        app.layout = disposition_operateur
+        _callbacks(app, session, descriptions, mode=mode, scenario_initial=scenario_initial)
+        return app
 
     def disposition():
         return html.Div([
@@ -544,24 +588,42 @@ def creer_application(session: Session, *, scenario_initial: str | None = None,
     ], id="racine", className="hmi")
 
     app.layout = disposition
-    _callbacks(app, session, descriptions)
+    _callbacks(app, session, descriptions, mode=mode, scenario_initial=scenario_initial)
     return app
 
 
 # ----- Comportement -----------------------------------------------------------
 
 
-def _callbacks(app: Dash, session: Session, descriptions: dict) -> None:
-    @app.callback(Output("description-scenario", "children"), Input("choix-scenario", "value"))
-    def _description(chemin):
-        return descriptions.get(chemin, "")
+def _callbacks(app: Dash, session: Session, descriptions: dict, *, mode: str = "developpement",
+               scenario_initial: str | None = None) -> None:
+    # En mode opérateur, les rappels dont les zones ne sont pas dans la page ne sont pas enregistrés.
+    developpement = mode != "operateur"
 
-    @app.callback(Output("message-essai", "children"),
-                  Input("bouton-lancer", "n_clicks"), Input("bouton-pause", "n_clicks"),
-                  Input("bouton-arreter", "n_clicks"), Input("choix-vitesse", "value"),
-                  State("choix-scenario", "value"), State("choix-tolerant", "value"),
-                  prevent_initial_call=True)
-    def _commandes(_l, _p, _a, vitesse, chemin, tolerant):
+    if developpement:
+        @app.callback(Output("description-scenario", "children"), Input("choix-scenario", "value"))
+        def _description(chemin):
+            return descriptions.get(chemin, "")
+
+        @app.callback(Output("message-essai", "children"),
+                      Input("bouton-lancer", "n_clicks"), Input("bouton-pause", "n_clicks"),
+                      Input("bouton-arreter", "n_clicks"), Input("choix-vitesse", "value"),
+                      State("choix-scenario", "value"), State("choix-tolerant", "value"),
+                      prevent_initial_call=True)
+        def _commandes_developpement(_l, _p, _a, vitesse, chemin, tolerant):
+            return _commandes(vitesse, chemin, tolerant)
+    else:
+        @app.callback(Output("message-essai", "children"),
+                      Input("bouton-lancer", "n_clicks"), Input("bouton-pause", "n_clicks"),
+                      Input("bouton-arreter", "n_clicks"), Input("choix-vitesse", "value"),
+                      prevent_initial_call=True)
+        def _commandes_operateur(_l, _p, _a, vitesse):
+            if not scenario_initial:
+                return ("Aucun scénario : relancer avec python lancer.py scenarios/<scénario>.json "
+                        "--interface --mode operateur.")
+            return _commandes(vitesse, scenario_initial, [])
+
+    def _commandes(vitesse, chemin, tolerant):
         declencheurs = {p.split(".")[0] for p in ctx.triggered_prop_ids}
         # Si la cadence et le lancement arrivent ensemble, le lancement l'emporte
         # (il applique la cadence choisie).
@@ -596,10 +658,11 @@ def _callbacks(app: Dash, session: Session, descriptions: dict) -> None:
     def _libelle_nb(n):
         return "Couleur" if n and n % 2 else "Noir et blanc"
 
-    @app.callback(Output("page-conduite", "className"), Output("page-analyse", "className"),
-                  Output("page-journal", "className"), Input("onglets", "value"))
-    def _pages(onglet):
-        return tuple("page" if onglet == p else "page cachee" for p in ("conduite", "analyse", "journal"))
+    if developpement:
+        @app.callback(Output("page-conduite", "className"), Output("page-analyse", "className"),
+                      Output("page-journal", "className"), Input("onglets", "value"))
+        def _pages(onglet):
+            return tuple("page" if onglet == p else "page cachee" for p in ("conduite", "analyse", "journal"))
 
     @app.callback(Output("zone-detail", "className"), Output("bouton-detail", "children"),
                   Input("bouton-detail", "n_clicks"), Input("bandeau-T", "n_clicks"),
@@ -623,11 +686,16 @@ def _callbacks(app: Dash, session: Session, descriptions: dict) -> None:
         prevus = session.cycles_prevus or 0
         if sc:
             cadence = "max" if session.vitesse is None else f"× {session.vitesse:g}"
+            if developpement:
+                titre = [html.Div(sc["nom"], className="essai-nom"),
+                         html.Div(f"Graine {sc['graine']}, version {sc.get('version', 'n.d.')}, cadence {cadence}",
+                                  className="essai-meta")]
+            else:  # le nom du scénario donnerait la réponse au participant de l'essai EX-Q-03
+                titre = [html.Div("Essai de surveillance", className="essai-nom"),
+                         html.Div(f"Cadence {cadence}", className="essai-meta")]
             essai = [
                 html.Span(LIBELLES_STATUT[st], className=f"pastille statut-{st}"),
-                html.Div([html.Div(sc["nom"], className="essai-nom"),
-                          html.Div(f"Graine {sc['graine']}, version {sc.get('version', 'n.d.')}, cadence {cadence}",
-                                   className="essai-meta")]),
+                html.Div(titre),
                 html.Div([html.Div(className="progression-barre",
                                    style={"width": f"{min(100, 100 * n / prevus) if prevus else 0:.1f}%"})],
                          className="progression", title=f"{_entier(n)} / {_entier(prevus)} cycles"),
@@ -655,13 +723,19 @@ def _callbacks(app: Dash, session: Session, descriptions: dict) -> None:
     # sur l'horloge directement : un rendu lourd n'est donc jamais remplacé par
     # une réponse vide arrivée après lui.
 
-    @app.callback(Output("version-conduite", "data"), Output("version-analyse", "data"),
-                  Output("version-journal", "data"), Input("horloge", "n_intervals"),
-                  State("version-conduite", "data"), State("version-analyse", "data"),
-                  State("version-journal", "data"))
+    def _version_conduite():
+        return [session.numero, len(session.k), session.statut, bool((session.ss5 or {}).get("demande"))]
+
+    if not developpement:
+        @app.callback(Output("version-conduite", "data"), Input("horloge", "n_intervals"),
+                      State("version-conduite", "data"))
+        def _versions_operateur(_n, v_conduite):
+            nouvelle = _version_conduite()
+            return nouvelle if nouvelle != v_conduite else no_update
+
     def _versions(_n, v_conduite, v_analyse, v_journal):
         numero, n, statut = session.numero, len(session.k), session.statut
-        conduite = [numero, n, statut, bool((session.ss5 or {}).get("demande"))]
+        conduite = _version_conduite()
         # Graphes d'analyse : au plus toutes les 2 s pendant l'essai, pour rester fluide.
         analyse = [numero, statut, int(time.time() // 2) if statut == EN_COURS else n]
         journal = [numero, statut, len(session.evenements), n // 10]
@@ -669,14 +743,19 @@ def _callbacks(app: Dash, session: Session, descriptions: dict) -> None:
                      for nouvelle, ancienne in ((conduite, v_conduite), (analyse, v_analyse),
                                                 (journal, v_journal)))
 
-    # --- Chaîne de traitement, toujours visible ---
-
-    @app.callback(*[Output(f"module-{c}", "children") for c in MODULES],
-                  *[Output(f"module-{c}", "className") for c in MODULES],
-                  Input("version-conduite", "data"))
     def _chaine(_v):
         modules, classes = _rendre_modules(session.instantane(complet=False, fenetre=1))
         return [*modules, *classes]
+
+    if developpement:
+        # Versions des trois zones, puis chaîne de traitement, toujours visible.
+        app.callback(Output("version-conduite", "data"), Output("version-analyse", "data"),
+                     Output("version-journal", "data"), Input("horloge", "n_intervals"),
+                     State("version-conduite", "data"), State("version-analyse", "data"),
+                     State("version-journal", "data"))(_versions)
+        app.callback(*[Output(f"module-{c}", "children") for c in MODULES],
+                     *[Output(f"module-{c}", "className") for c in MODULES],
+                     Input("version-conduite", "data"))(_chaine)
 
     # --- Page de conduite ---
 
@@ -706,6 +785,9 @@ def _callbacks(app: Dash, session: Session, descriptions: dict) -> None:
     def _reponse(_c, _r):
         reponse = "confirme" if ctx.triggered_id == "bouton-confirmer" else "refuse"
         return session.repondre(reponse)
+
+    if not developpement:
+        return
 
     # --- Page d'analyse ---
 
@@ -993,18 +1075,22 @@ def _classe(texte: str) -> str:
 
 def servir(scenario: str | None = None, *, cycles: int | None = None, sortie: str | None = None,
            vitesse: float | None = 1.0, tolerant: bool = False, silencieux: bool = True,
-           port: int = 8050, ouvrir: bool = True, a_la_fin=None) -> int:
-    """Démarre l'interface ; lance tout de suite le scénario s'il est donné."""
+           port: int = 8050, ouvrir: bool = True, a_la_fin=None, mode: str = "developpement",
+           lancer_tout_de_suite: bool = True) -> int:
+    """Démarre l'interface ; lance tout de suite le scénario s'il est donné (sauf si
+    lancer_tout_de_suite est faux : l'animateur clique alors sur « Lancer l'essai »)."""
     logging.getLogger("werkzeug").setLevel(logging.ERROR)
-    session = Session()
+    session = Session(mode=mode)
     session.a_la_fin = a_la_fin
     cle_vitesse = next((c for c, v in VITESSES.items() if v == vitesse), "1")
-    app = creer_application(session, scenario_initial=scenario, vitesse_initiale=cle_vitesse)
-    if scenario:
+    app = creer_application(session, scenario_initial=scenario, vitesse_initiale=cle_vitesse, mode=mode)
+    if scenario and lancer_tout_de_suite:
         session.lancer(scenario, vitesse=vitesse, cycles=cycles, tolerant=tolerant, silencieux=silencieux,
                        sortie=sortie)
     adresse = f"http://127.0.0.1:{port}/"
     print(f"Interface opérateur : {adresse}  (Ctrl+C pour quitter)", flush=True)
+    if mode == "operateur":
+        print("Mode opérateur : seulement la conduite, sans grandeurs vraies ni nom de scénario.", flush=True)
     if ouvrir:
         threading.Timer(1.2, lambda: webbrowser.open(adresse)).start()
     try:
