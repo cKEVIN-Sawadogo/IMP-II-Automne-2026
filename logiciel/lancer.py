@@ -36,6 +36,9 @@ def main() -> int:
                    help="avec --temps-reel : affichage texte seul, sans interface web")
     p.add_argument("--interface", action="store_true",
                    help="ouvre l'interface web ; sans scénario, il se choisit dans l'interface")
+    p.add_argument("--mode", choices=("developpement", "operateur"), default="developpement",
+                   help="interface web : developpement (par défaut, tout est montré) ou operateur "
+                        "(conduite seule, sans grandeurs vraies ni nom de scénario : essai d'utilisabilité)")
     p.add_argument("--port", type=int, default=8050, help="port de l'interface web (8050)")
     p.add_argument("--sans-navigateur", action="store_true",
                    help="n'ouvre pas le navigateur automatiquement")
@@ -55,14 +58,21 @@ def main() -> int:
 
     if args.interface or (args.temps_reel and not args.console):
         from jumeau.ss5_interface.tableau import servir
+        operateur = args.mode == "operateur"
         if args.scenario:
             # Un scénario invalide est refusé avant d'ouvrir l'interface.
-            print(f"Scénario : {charger(args.scenario)['nom']}")
-        return servir(args.scenario, cycles=args.cycles, sortie=args.sortie,
-                      vitesse=1.0 if args.temps_reel or not args.scenario else None,
+            nom = charger(args.scenario)["nom"]
+            print("Scénario chargé." if operateur else f"Scénario : {nom}")
+        if operateur:
+            # Essai d'utilisabilité : l'animateur lance la présentation par « Lancer l'essai »,
+            # à la cadence × 60 proposée (ou en temps réel avec --temps-reel).
+            vitesse, tout_de_suite = (1.0, True) if args.temps_reel else (60.0, False)
+        else:
+            vitesse, tout_de_suite = (1.0 if args.temps_reel or not args.scenario else None), True
+        return servir(args.scenario, cycles=args.cycles, sortie=args.sortie, vitesse=vitesse,
                       tolerant=args.tolerant, silencieux=args.silencieux, port=args.port,
-                      ouvrir=not args.sans_navigateur,
-                      a_la_fin=_afficher_fin)
+                      ouvrir=not args.sans_navigateur, a_la_fin=_afficher_fin,
+                      mode=args.mode, lancer_tout_de_suite=tout_de_suite)
 
     if not args.scenario:
         p.error("indiquer un fichier de scénario, ou --verifier JOURNAL")

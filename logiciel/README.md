@@ -38,6 +38,12 @@ Chaque essai écrit dans `sorties\<scénario>_<date>\` :
 
 ## Interface opérateur (SS-5)
 
+**Essai d'utilisabilité (EX-Q-03).** En mode opérateur, la page ne montre que la conduite : ni grandeurs vraies de SS-1, ni chaîne de traitement, ni analyse, ni journal, ni nom de scénario. L'animateur choisit le scénario en ligne de commande, puis clique sur « Lancer l'essai » (cadence × 60 proposée) :
+
+```powershell
+.\.venv\Scripts\python.exe lancer.py scenarios\derive_lente.json --interface --mode operateur
+```
+
 L'interface s'ouvre dans le navigateur à l'adresse http://127.0.0.1:8050/ (option `--port` pour en changer, `--sans-navigateur` pour ne pas l'ouvrir automatiquement). Elle lance le jumeau complet et montre les sorties de chaque sous-système, cycle par cycle.
 
 - **Barre d'essai** : choix du scénario, cadence (temps réel, × 10, × 60, au plus vite), mode tolérant aux pannes, lancement, pause et arrêt. Un nouveau scénario ne s'applique qu'au clic sur « Lancer l'essai ».
